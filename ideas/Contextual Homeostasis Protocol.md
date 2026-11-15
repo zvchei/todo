@@ -1,52 +1,179 @@
 # The Contextual Homeostasis Protocol (CHP)
 
-This article describes a design sketch for a fluid, state-driven interaction model for human and agent interfaces. CHP is not intended to be a rigid transport-level protocol with mandatory client memory semantics. Instead, it is a way for peers to negotiate context, expose available actions, and publish state transitions in a partially-updated, server-directed conversation. The server reveals state and permitted actions; the client may interpret, retain, archive, or discard that information as it sees fit.
+Modern APIs often force a trade-off between static REST schemas and more complex RPC layers. The Contextual Homeostasis Protocol (CHP) explores a different pattern: dynamic state machines communicated through structured updates that can be interpreted by autonomous AI agents and runtime-rendered interfaces. CHP is a continuous dialogue in which either peer can publish context and an action horizon, and the other may invoke an offered action. Either peer can then publish further updates, while each manages its own context.
 
-Modern APIs often force a trade-off between static REST schemas and more complex RPC layers. The Contextual Homeostasis Protocol (CHP) explores a different pattern: dynamic state machines expressed in a lightweight syntax that can be interpreted by both autonomous AI agents and runtime-rendered human interfaces. CHP works as a continuous dialogue loop in which the server presents an immediate action horizon, the client executes a command or provides requested arguments, and the server updates its state payloads to produce a refreshed menu. In CHP, context represents server-authoritative session state expressed through partial updates and intent signaling; the server determines the schemas, tools, and actions exposed to the client for its next invocation, while the client interprets and manages that context according to its own requirements.
+## Protocol Semantics and Reference Notation
 
-## Protocol Syntax and Mechanics
+CHP defines the meaning of peer updates. TOML is the principal reference representation used in this article's examples; other encodings may represent the same CHP concepts differently. The protocol relies on the following concepts:
 
-CHP uses a lightweight layout to reduce byte overhead and provide a clear structure for both machine parsers and human developers. The protocol relies on the following concepts:
+### State, Tables, and Sequences
+Each peer's state is a collection of named entries, including root-level entries, whose values may be scalars, tables, or sequences. CHP defines how updates are sent to the peer and how they should be interpreted. In the TOML implementation of CHP, a field or a whole entry can be updated by direct assignment or by partial update. An extension operation is also defined to append new elements to a sequence.
 
-* **Custom State Tables, Arrays, and Schemas**: The server transmits arbitrary named state tables, such as `[state]` or `[device]`, to represent current session parameters. By default, state tables act as partial updates: the sender transmits only modified or new fields, and omitted fields retain their prior values. Sending an empty table (e.g., `state = {}` or an empty `[state]`) signals a request to clear or delete that table.
+Example:
 
-    TOML array-of-tables entries, such as `[[messages]]`, represent contextual arrays. Each entry creates an object from its supplied fields and appends it to the matching local array without merging into earlier entries. Transmitting an empty array (such as `messages = []`) signals an intent to clear or delete the array.
+```toml
+[device.motor]
+rpm = 0
+```
 
-    An optional `[schema.<name>]` table defines the expected structure of `[<name>]` (or elements of `[[<name>]]`) using a TOML representation of a constrained subset of JSON Schema. CHP adopts the standard JSON Schema keywords that are relevant to tool and UI metadata: `type`, `properties`, `required`, `description`, and `enum`. Each schema update fully replaces the previous schema with that name. When a replacement schema omits a property definition, the server signals that the field has been deleted; the client may remove it from its local state table or handle the deletion in another way. Schemas can be sent at any time, allowing client interfaces or UI renderers to adapt on the fly.
+This event signals an update to the `device.motor` table, specifically setting the `rpm` field to `0`, without affecting any other fields that may exist in the table.
 
-* **Partial Update Etiquette & Client Autonomy**: The protocol establishes conventions for signalling intent (such as partial updates, array accumulation, or empty-container deletions), but how a peer internally handles, retains, or invalidates prior state is not strictly mandated. Interpretation is an implicit contract and communication etiquette: while the server indicates its immediate context and intended state changes, the client remains free to retain past messages in a conversation history, archive superseded state tables, or purge deleted items immediately.
+It is equivalent to:
 
-* **Reserved Keywords**: CHP reserves a small set of table names for protocol-level semantics. These names are part of the CHP control vocabulary and are treated specially by implementations:
+```toml
+device.motor.rpm = 0
+```
+
+By contrast, `device.motor = { rpm = 0 }` replaces the whole `device.motor` table, including any other fields it previously contained.
+
+Sequences are ordered values. CHP updates can replace a sequence in full or extend it by appending an event; they cannot address an element by index. In the TOML representation, `a = [1, 2, 3]` assigns the whole sequence, while an array-of-tables entry appends an object:
+
+```toml
+[[messages]]
+text = "hello"
+```
+
+Each such entry appends one object, without merging it into earlier entries. This extension form cannot append scalar values. An empty entry (`[[messages]]` with no fields) appends an empty object. An empty assignment such as `messages = []` signals an empty sequence; the receiver may keep it empty, delete it, or ignore the signal.
+
+TOML does not allow assignment and extension of the same path in one document. A TOML representation that needs both operations must put them in separate documents and transmit them sequentially; this is a TOML constraint, not a CHP rule about messages.
+
+CHP defines appending scalar values too, although the TOML reference representation only supports appending objects via array-of-tables entries. The following illustrative syntax would require an extension to TOML; neither example is standard TOML.
+
+```toml
+# Example of scalar sequence extension (not standard TOML)
+[[numbers]]
+42
+```
+
+```toml
+[[messages]]
+"""
+This is an example of a multi-line string in a scalar message.
+"""
+```
+
+**Empty containers are up to the receiver.** CHP has no delete operation. An encoding that represents empty tables or sequences can use an empty container to signal that the container is now empty. The receiving peer decides what that means for its context: it may delete the entry, keep an empty table or sequence, or ignore the signal; it may also decide differently for different paths. A peer that needs a particular reading must document it, for example through a schema description. In TOML, which has no null, an empty table can indicate that a field is gone or that it is an empty table; the receiver decides which meaning applies.
+
+**Incoherent updates are up to the receiver.** CHP does not guarantee that a peer's messages are consistent with each other or with the schemas it published: an update may treat a sequence as a table or vice versa, or carry values its schema does not describe, and a new schema may not match the data already sent. The receiving peer decides how to react. A reasonable default is to trust the publishing peer: an update that changes a value's shape rewrites that value, and data and schema that disagree are both kept. A receiver may instead reject or ignore such an update, or keep only the part of the data that its schema describes.
+
+**Published values can always change.** State is last-write-wins: a peer may change any value it published, at any time, and nothing records what it was before. A receiver that relies on a value staying fixed, such as a commitment or a move already played, must not trust the peer's current state for it: it keeps its own copy of what it relied on, or treats the path as final and refuses any later change. A protocol built on CHP that needs fixed values documents which paths are final, so that an honest sender never changes them.
+
+### Schemas
+
+Schema keywords use the vocabulary of JSON Schema, a standard for describing JSON structures; CHP uses a constrained subset of its keywords, including `type`, `properties`, `required`, `description`, and `enum`. In the principal TOML implementation, schemas are represented with TOML tables, arrays, and values. For example, `[schema.<name>]` describes the expected structure of `<name>` (or elements in its sequence). Each schema update fully replaces the previous schema with that name. Schemas are suggestions, not validation rules: a schema does not make data invalid, and data does not make a schema invalid. A peer can signal that a field is gone by sending an empty value at its path (see above), or by omitting the field from a replacement schema. The receiving peer decides how to interpret either signal: for example, a UI may stop rendering an omitted field, and a peer may remove the corresponding state, ignore it, or keep it. Schemas can be sent at any time, allowing interfaces or UI renderers to adapt on the fly.
+
+Schemas describe the expected structure of data and provide metadata for tools and user interfaces. They are optional, but useful for guiding how peers interpret and display the data.
+
+This TOML 1.1 example describes `device.motor.rpm` as an integer and uses `description` metadata to explain the field to an interface:
+
+```toml
+[schema.device]
+type = "object"
+properties = {
+  motor = {
+    type = "object",
+    properties = {
+      rpm = {
+        type = "integer",
+        description = "Current motor speed in revolutions per minute.",
+      },
+    },
+  },
+}
+```
+
+
+
+### Partial Update Etiquette & Receiver Autonomy
+
+The protocol establishes conventions for signalling intent (such as partial updates, sequence extension, or empty-container signals), but how a peer internally handles, retains, or invalidates prior state is not strictly mandated. Interpretation is an implicit contract and communication etiquette: a peer publishing an update indicates its intended state changes, while the receiving peer remains free to retain past messages in a conversation history, archive superseded state, or discard entries according to its own policy.
+
+### Reserved Names
+
+CHP reserves a small set of names for protocol-level semantics. In the TOML reference representation, they appear as tables and are treated specially by implementations:
 
   * `[schema]`
   * `[actions]`
   * `[tools]`
   * `[calls]`
 
-  Other names are defined by the service. Reserved names carry protocol meaning; non-reserved names are implementation-defined state or convenience structures. A client should not assume that a particular non-reserved table name has any fixed semantics unless the server communicates that meaning through a schema or explicit documentation.
+Other names are defined by the application. Reserved names carry protocol meaning; non-reserved names are application-defined state or convenience structures. A peer should not assume that a particular non-reserved name has fixed semantics unless the other peer communicates that meaning through a schema or explicit documentation.
 
-* **Tool Definitions (`[tools.<name>]`)**: Tools are named capabilities defined as maps, with the name serving as the unique identifier. Each tool exposes a human-readable `description` field and an `args` object schema using the same constrained JSON Schema subset as state schemas. This is equivalent to an LLM tool-call parameter schema. Once transmitted, the client caches and maintains these tool definitions locally. The server may transmit a definition for a tool name at any time. If a definition with the same name already exists, the new definition fully replaces it.
+### Tool Definitions
 
-* **Action Horizons (`[actions]`)**: The server publishes a `select` array of active tool names representing the immediate execution horizon. The client is restricted to invoking a tool present within this list. Every `[actions]` table fully replaces the preceding action horizon; it is not merged with it.
+Tools are named capabilities, with the name serving as the unique identifier. Each tool exposes a description and an argument schema using the same constrained JSON Schema subset as state schemas. This is equivalent to an LLM tool-call parameter schema. A peer caches received tool definitions locally. Either peer may publish a definition for a tool name at any time. If a definition with the same name already exists, the new definition fully replaces it. In the TOML reference representation, tools use `[tools.<name>]`, with `description` and an `args` object schema. A tool that takes no arguments may omit `args`; this is equivalent to an object schema with no properties. `id` must never appear in `args.required`.
 
-* **Semi-Asynchronous Updates**: The server may transmit state, schema, tool, or action updates at any time. A client may invoke only one action from the most recent action list it has received. Servers should avoid replacing an offered action list before the client invokes one of its actions, to reduce interference and stale-horizon races. A server that dynamically replaces an outstanding list must handle calls racing with that replacement in a way that preserves session consistency for the application.
+For example, this definition advertises a tool that takes a target temperature:
 
-* **Dual Roles**: CHP is duplex: either peer may act as both a client and a server in the same session. A "client" may therefore publish object state, schemas, tools, and actions using the same protocol structures as a server. A peer that does not support processing peer-originated updates may ignore them. This allows agent-to-agent communication.
+```toml
+[tools.set_thermostat]
+description = "Set the device target temperature."
+args = {
+  type = "object",
+  properties = {
+    temperature = {
+      type = "number",
+      description = "Target temperature in degrees Celsius.",
+    },
+  },
+  required = ["temperature"],
+}
+```
 
-* **Client Invocations (`[[calls.<tool_name>]]`)**: The client transmits execution commands by appending an entry to a contextual array named after the tool being invoked, supplying required parameters directly as key-value pairs within that entry. A call is a discrete event, not persistent state, so it follows the same accumulation semantics as other contextual arrays (see below): each `[[calls.<tool_name>]]` entry triggers a new, independent invocation rather than replacing a prior one. This matters because a running session may have other calls already pending or executing in the background; a single-table (`[calls.<tool_name>]`) representation would look like a state refresh and could not represent a second invocation of the same tool. Although the current protocol version permits only one action from the offered list per message, the array-based container reserves support for multiple simultaneous or repeated invocations, including repeated calls to the same tool, in a future version.
+### Action Horizons
 
-* **Optional Call Correlation (`id`)**: A tool may advertise an optional `id` argument in `args.properties`, but `id` must never appear in `args.required` as not every client may support generating random identifiers. Client SDKs or transport wrappers may inject the unique identifier into this field without requiring the agent or human operator to generate one. If an `id` is supplied, a server may expose schema-described current request state so the client can render and correlate operations across multiplexed channels. The request-state map key is a client-side context key and may differ from the `id` field inside the request object, which is the server-supported request identity used for correlation. Each entry may describe a pending, successful, or failed operation. A server may also expose schema-described historical lifecycle and outcome records, including timestamps, for reference by an operator or agent. If `id` is omitted, the server processes the invocation normally and must not reject the call for that reason.
+Either peer may publish a list of active tool names representing its current action horizon. An active action can be called any number of times, at any time while it remains active. Each action-horizon update replaces the previous list in full; names omitted from the new list are no longer offered. For example:
 
-* **Application-Level Request State**: Names such as `[requests.<key>]` are arbitrary application-level table names, not reserved CHP keywords. When a service uses them, it should describe their purpose and structure to the client through schemas, allowing the client to discover which table represents current request state for a specific operation. The `[requests.<key>]` naming convention is clear and reusable, but it is optional; services may use other names instead. Either structure may be omitted, renamed, or represented differently; neither is required by CHP. Clients may maintain their own local audit trail, but CHP does not require server-managed history.
+```toml
+[actions]
+active = ["set_thermostat", "shutdown"]
+```
+
+A later update replaces that horizon rather than adding to it:
+
+```toml
+[actions]
+active = ["shutdown"]
+```
+
+The TOML reference representation uses the `active` array in `[actions]`. The list may name tools whose definitions the receiving peer has not received; that peer decides how to treat them.
+
+### Interaction Etiquette
+
+Either peer may publish updates at any time. An action remaining active does not mean that every invocation is appropriate: peers should follow the rules of the interaction, even when those rules impose limits that CHP does not express. For example, in a turn-based game, peers should wait for each other's turns rather than play repeatedly just because a move remains active.
+
+An application may require one-shot actions or a choice among alternatives, but CHP does not yet define these action types. Such requirements are part of the application agreement between peers, not enforced by CHP.
+
+Updates and calls can cross in transit: a peer may invoke an action based on a horizon it received just before that horizon changed. Applications should account for such races and agree how to handle stale calls; CHP does not prescribe a resolution.
+
+### Dual Roles
+
+CHP is duplex and does not enforce a particular server-client relationship: either peer may publish state, schemas, tools, and actions, and either may invoke the other's offered actions in the same session. A peer that does not support processing a particular kind of update may ignore it, considering it a breach of etiquette.
+
+### Tool Invocations
+
+An invocation transmits a tool name and its arguments. A call is an event, not persistent state: each call triggers a new, independent invocation rather than replacing a prior one. In the TOML reference representation, calls use array-of-tables entries named after the tool, such as `[[calls.<tool_name>]]`, with arguments as keys in the entry.
+
+In that representation, an entry with no keys, such as `[[calls.shutdown]]`, is an invocation without arguments. Apart from the optional `id`, every key in a call entry is a tool argument.
+
+```toml
+[[calls.set_thermostat]]
+id = "1234"
+temperature = 22
+```
+
+### Optional Call Correlation (`id`)
+
+To track tool calls and state across multiple invocations, a tool may advertise an optional `id` argument in `args.properties`. An `id` must never appear in `args.required` as not every peer may support generating random identifiers. Any peer should consider random identifiers. Use of an `id` is not mandatory, and peers should consider that the other peer may not support one. It is also advisable to maintain a separate index or mapping in the internal state and to limit the area of effect of an `id` only in the CHP interaction context.
 
 ## Protocol Execution Trace
 
 The following examples are illustrative. They show one possible way to use CHP in practice, not a mandatory serialization or state-management contract.
 
-Although serialisation can vary across languages, TOML is the principal reference representation. The following sequence illustrates a mixed-mode session between a client and an automated espresso machine.
+The following sequence uses TOML, the principal reference representation, to illustrate a mixed-mode session between two peers, one of which controls an automated espresso machine.
 
 ```toml
-# Server:
+# Peer A:
 
 [schema.state]
 type = "object"
@@ -59,7 +186,7 @@ current = "IDLE"
 description = "Heat water to target temperature"
 args.type = "object"
 args.properties.temp_c = { type = "integer", description = "Target temperature in degrees Celsius" }
-args.properties.id = { type = "string", description = "Optional client call correlation ID" }
+args.properties.id = { type = "string", description = "Optional call correlation ID" }
 args.required = ["temp_c"]
 
 [tools.check_reservoir]
@@ -69,11 +196,11 @@ description = "Check water level in reservoir"
 description = "Power down the system"
 
 [actions]
-select = ["heat_boiler", "check_reservoir", "shutdown"]
+active = ["heat_boiler", "check_reservoir", "shutdown"]
 ```
 
 ```toml
-# Client:
+# Peer B:
 # state = { current = "IDLE" }
 
 [[calls.heat_boiler]]
@@ -82,7 +209,7 @@ id = "call_uuid_88f1"
 ```
 
 ```toml
-# Server:
+# Peer A:
 
 [schema.state]
 type = "object"
@@ -105,16 +232,16 @@ description = "Cancel the current operation"
 description = "Read the current boiler temperature"
 
 [actions]
-select = ["cancel", "query_temp", "shutdown"]
+active = ["cancel", "query_temp", "shutdown"]
 ```
 
 ```toml
-# Client:
+# Peer B:
 # state = { current = "HEATING", message = "Boiler active. Target: 93C." }
 ```
 
 ```toml
-# Server:
+# Peer A:
 
 [state]
 current = "THERMAL_READY"
@@ -141,84 +268,92 @@ args.properties.temperature = { type = "string", enum = ["hot", "cold"] }
 args.required = ["ml", "temperature"]
 
 [actions]
-select = ["grind_beans", "dispense_water", "shutdown"]
+active = ["grind_beans", "dispense_water", "shutdown"]
 ```
 
 ```toml
-# Client:
+# Peer B:
 
 [[calls.shutdown]]
 ```
 
 ```toml
-# Server
+# Peer A:
 
 [schema.state]
 type = "object"
 properties.current = { type = "string" }
-# The 'message' field is removed.
+# The replacement schema omits 'message'; a UI may stop displaying it.
 
 [state]
 current = "SHUTTING_DOWN"
 
 [actions]
-select = []
+active = []
 ```
 
-### Contextual Arrays and State Deletions
-
-Contextual arrays accumulate entries across partial server updates. Empty containers (`[]` or `{}`) signal the intent to clear or delete the corresponding array or state table:
+### Sequences and Empty Containers
 
 ```toml
-# Server:
+# Peer A:
 
-[[messages]]
-content = "Hello!"
-```
+[device.motor]
+rpm = 1200
 
-```toml
-# Client:
-# messages = [{ content = "Hello!" }]
+[[device.events]]
+kind = "start"
 ```
 
 ```toml
-# Server:
-
-[[messages]]
-content = "How are you?"
+# Peer B:
+# device = { motor = { rpm = 1200 }, events = [{ kind = "start" }] }
 ```
 
 ```toml
-# Client:
-# messages = [{ content = "Hello!" }, { content = "How are you?" }]
+# Peer A:
+
+[[device.events]]
+
+[device.motor.limits]
+max_rpm = 3000
 ```
 
 ```toml
-# Server:
-
-messages = []
-state = {}
+# Peer B:
+# device = { motor = { rpm = 1200, limits = { max_rpm = 3000 } },
+#            events = [{ kind = "start" }, {}] }
+# The field-less [[device.events]] entry appended an empty object.
 ```
 
 ```toml
-# Client:
-# The 'messages' array is deleted or emptied: messages = [].
-# The 'state' table is cleared/deleted.
+# Peer A:
+
+device.events = []
+device.motor.limits = {}
+```
+
+```toml
+# Peer B:
+# A peer that reads empty containers as deletions:
+# device = { motor = { rpm = 1200 } }
+# A peer that keeps them:
+# device = { motor = { rpm = 1200, limits = {} }, events = [] }
+# Either is valid; 'rpm' is untouched in both.
 ```
 
 ## Architectural Principles
 
 * **Contextual Homeostasis**: A homeostatic system holds one condition steady through small, continual corrections. In CHP, that condition is alignment: each peer keeps its local context in parity with what the other peer publishes. Each message carries only what changed, so a context can shrink as well as grow. The peers only share the conventions for signalling change. Applied consistently, this keeps a runtime-rendered UI or an AI agent's context window current, while retaining each peer's autonomy over it.
 
-* **Client Agnostic**: AI agents parse the raw tool maps and unique action names to make programmatic decisions. Human client applications read the same payloads to dynamically render native widgets, text inputs, and select fields at runtime.
+* **Peer Agnostic**: AI agents parse tool definitions and action names to make programmatic decisions. Runtime-rendered interfaces can use the same information to present widgets, text inputs, and select fields.
 
-* **Transport Agnostic**: The protocol is shaped to function over various transport layers, including serial, WebSocket, and TCP sockets, without requiring special client or server logic for the transport itself.
+* **Transport Agnostic**: CHP can operate over transport layers such as serial, WebSocket, and TCP sockets. Byte-stream transports such as serial or TCP need a binding-defined way to frame their wire data. Transports that already carry discrete messages provide their own boundaries.
 
-* **Client Autonomy**: Partial updates, accumulation, and empty-container resets communicate server intent rather than strictly enforcing client-side memory management. The client remains autonomous in deciding whether to preserve historical entries, archive obsolete states, or purge data immediately.
+* **Peer Autonomy**: Partial updates, accumulation, and empty-container signals communicate the publishing peer's intent rather than enforcing how the receiving peer manages its context. Each peer decides whether to preserve history, archive superseded state, or discard data.
 
 ## Application-Level Error State Modeling
 
-CHP does not mandate a rigid, protocol-level error structure. Instead, failures and rejected invocations are communicated as application-level state transitions. A service may update fields such as `state.status = "ERROR"`. However, a state is typically considered global across the entire client-server interaction. An informal `[requests.<key>]` map can carry the current state of each request; the map key is a client-side context key, while the request object's `id` is the server-supported request identity and the two may differ. That structure may be omitted. Its fields and representation are application-level design choices, not CHP requirements. A client may keep any additional local audit trail it needs, but CHP does not require the server to maintain such history. For example:
+CHP does not mandate a rigid, protocol-level error structure. Instead, failures and rejected invocations are communicated as application-level state transitions. An application may update fields such as `state.status = "ERROR"`. A state may be global to the session, while an informal `[requests.<key>]` map can carry the current state of each request. The map key is a local context key, while the request object's `id` identifies the request; they may differ. This structure is optional, and its fields and representation are application-level choices. Peers may keep their own audit trails; CHP does not require published history. For example:
 
 ```toml
 [requests.req_9910]
@@ -233,17 +368,19 @@ status = "ERROR"
 error = "The service is unavailable."
 
 [actions]
-select = ["insert_entry", "relate", "show", "find"]
+active = ["insert_entry", "relate", "show", "find"]
 ```
 
-Human interfaces, CLI clients, and AI agents inspect these application-level updates and decide locally whether to display the error, write it to `stderr`, retry the call, or take another action.
+Interfaces, CLI applications, and AI agents inspect these updates and decide locally whether to display the error, write it to `stderr`, retry the call, or take another action.
 
 ## Open Questions and Future Work
 
-* **Schema Refresh / Rehydration**: The protocol currently has no explicit mechanism for requesting a missing or out-of-date schema, or for recovering state after a missed update. Partial updates assume that every earlier message was applied, so a client that misses one or restarts falls out of step, often without noticing, and has no protocol-level way to ask for a correction. This leaves a gap in the Contextual Homeostasis principle: corrections reach the client, but the client cannot report drift. A future version should define how a client asks for a schema refresh or a full state snapshot without guessing state structure.
+* **Schema Refresh / Rehydration**: The protocol currently has no explicit mechanism for requesting a missing or out-of-date schema, or for recovering state after a missed update. Partial updates assume that every earlier message was applied, so a peer that misses one or restarts falls out of step, often without noticing, and has no protocol-level way to ask for a correction. This leaves a gap in the Contextual Homeostasis principle: corrections reach a peer, but it cannot report drift. A future version should define how a peer asks for a schema refresh or a full state snapshot without guessing state structure.
 
-* **Retained Definitions**: The protocol currently has no explicit deletion mechanism for schemas or tools. Long-lived sessions that continuously introduce uniquely named definitions may therefore retain unnecessary client-side state and cause a memory leak. Implementations should consider session limits or client-side eviction.
+* **Retained Definitions**: The protocol currently has no explicit deletion mechanism for schemas or tools. Long-lived sessions that continuously introduce uniquely named definitions may therefore retain unnecessary peer-local state and cause a memory leak. Implementations should consider session limits or local eviction.
 
-* **Schema Definition**: The precise schema vocabulary and validation rules are still intentionally loose. A future version should specify the supported JSON Schema subset, including nested objects, arrays, nullable values, and handling of invalid data.
+* **Schema Definition**: The precise schema vocabulary and validation rules are still intentionally loose. A future version should specify the supported JSON Schema subset, including arrays, nullable values, and handling of invalid data. Implementations should preserve unknown schema keywords when relaying schemas.
 
-* **Concurrency and Race Handling**: The article describes action lists and server-directed state transitions, but it does not yet define a formal model for stale action horizons, overlapping calls, or race conditions across dynamic updates.
+* **Concurrency and Race Handling**: The article describes action lists and state transitions, but it does not yet define a formal model for stale action horizons, overlapping calls, or race conditions across dynamic updates.
+
+* **Action Types**: Active actions may be invoked repeatedly while active. A future version may also define one-shot and choice actions; their semantics are not yet specified.
